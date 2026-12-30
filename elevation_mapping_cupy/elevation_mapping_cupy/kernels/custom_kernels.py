@@ -169,9 +169,27 @@ def add_points_kernel(
     ramped_height_range_c,
     enable_edge_shaped=True,
     enable_visibility_cleanup=True,
+    enable_overhang_rejection=False,
+    overhang_margin=0.05,
+    overhang_max_age=1.0,
+    enable_cell_top_filter=False,
+    cell_top_margin=0.05,
 ):
+    # Cell-top filter: a point more than cell_top_margin below the highest point of its own cell in the same frame
+    # (frame_top) is dropped, neither fused nor used for cleanup. A cell straddling a step edge otherwise averages the
+    # riser face, seen head-on while climbing, with the upper tread, and the map shows a 10-15 deg ramp across the
+    # nosing instead of a step. A 2.5D map stores the top surface, so the lower points carry no height information.
+    #
+    # Overhang rejection: a 2.5D map keeps one height per cell, so points seen under an overhang (the pocket under an
+    # H-beam flange, under a table) land in the same cells as the overhang top and drag its height down, while their
+    # rays clear the top through visibility cleanup. With it on, a point is dropped (neither fused nor used for
+    # cleanup) when its ray passes more than overhang_margin below a cell's surface that is still observed:
+    #  - a point of the same frame higher than the ray in that cell (frame_top, from frame_top_kernel), or
+    #  - a valid map cell fused within overhang_max_age [s].
+    # The ray physically went under that surface, so the point lies beneath it. Surfaces no longer observed (e.g. a
+    # person who walked away) are cleaned up as before. frame_top stores the negated per-cell maximum (+inf = none).
     add_points_kernel = cp.ElementwiseKernel(
-        in_params="raw U center_x, raw U center_y, raw U R, raw U t, raw U map, raw U norm_map",
+        in_params="raw U center_x, raw U center_y, raw U R, raw U t, raw U map, raw U norm_map, raw U frame_top",
         out_params="raw U p, raw T newmap, raw T visibility",
         preamble=map_utils(
             resolution,
@@ -199,29 +217,13 @@ def add_points_kernel(
             p[i * 3 + 1] = valid;
             p[i * 3 + 2] = is_inside(idx);
             if (!valid) { return; }
-
-            if (is_inside(idx)) {
-                    U map_h = map[get_map_idx(idx, 0)];
-                    U map_v = map[get_map_idx(idx, 1)];
-                    U num_points = newmap[get_map_idx(idx, 4)];
-                    if (abs(map_h - z) > (map_v * ${mahalanobis_thresh})) {
-                        atomicAdd(&newmap[get_map_idx(idx, 5)], 1.0);
-                    }
-                    else {
-                        if (${enable_edge_shaped} && (num_points > ${wall_num_thresh}) && (z < map_h - map_v * ${mahalanobis_thresh} / num_points)) {
-                          // continue;
-                        }
-                        else {
-                            T new_h = (map_h * v + z * map_v) / (map_v + v);
-                            T new_v = (map_v * v) / (map_v + v);
-                            atomicAdd(&newmap[get_map_idx(idx, 0)], new_h);
-                            atomicAdd(&newmap[get_map_idx(idx, 1)], new_v);
-                            atomicAdd(&newmap[get_map_idx(idx, 2)], 1.0);
-                        }
-                        // visibility cleanup
-                    }
+            if (${enable_cell_top_filter} && is_inside(idx) && -frame_top[idx] > z + ${cell_top_margin}) {
+                p[i * 3 + 1] = 0;
+                return;
             }
-            if (${enable_visibility_cleanup}) {
+
+            bool occluded = false;
+            if (${enable_visibility_cleanup} || ${enable_overhang_rejection}) {
                 float ray_x, ray_y, ray_z;
                 float ray_length = ray_vector(t[0], t[1], t[2], x, y, z, ray_x, ray_y, ray_z);
                 ray_length = fminf(ray_length, (float)${max_ray_length});
@@ -290,6 +292,17 @@ def add_points_kernel(
                     U nmap_valid = map[get_map_idx(nidx, 2)];
                     // Time layer
                     U non_updated_t = map[get_map_idx(nidx, 4)];
+                    // Overhang: the ray passes well below a surface that is still being observed.
+                    if (${enable_overhang_rejection}) {
+                      bool seen_above = -frame_top[nidx] > nz + ${overhang_margin};
+                      bool known_above = nmap_valid > 0.5 && non_updated_t <= ${overhang_max_age}
+                                         && nmap_h > nz + ${overhang_margin};
+                      if (seen_above || known_above) {
+                        occluded = true;
+                        break;
+                      }
+                    }
+                    if (!${enable_visibility_cleanup}) {continue;}
                     // If invalid, do upper bound check, then skip
                     if (nmap_valid < 0.5) {
                       atomic_min_float(&visibility[get_map_idx(nidx, 2)], nz);
@@ -318,6 +331,31 @@ def add_points_kernel(
                     }
                 }
             }
+            if (occluded) {
+                p[i * 3 + 1] = 0;
+                return;
+            }
+            if (is_inside(idx)) {
+                    U map_h = map[get_map_idx(idx, 0)];
+                    U map_v = map[get_map_idx(idx, 1)];
+                    U num_points = newmap[get_map_idx(idx, 4)];
+                    if (abs(map_h - z) > (map_v * ${mahalanobis_thresh})) {
+                        atomicAdd(&newmap[get_map_idx(idx, 5)], 1.0);
+                    }
+                    else {
+                        if (${enable_edge_shaped} && (num_points > ${wall_num_thresh}) && (z < map_h - map_v * ${mahalanobis_thresh} / num_points)) {
+                          // continue;
+                        }
+                        else {
+                            T new_h = (map_h * v + z * map_v) / (map_v + v);
+                            T new_v = (map_v * v) / (map_v + v);
+                            atomicAdd(&newmap[get_map_idx(idx, 0)], new_h);
+                            atomicAdd(&newmap[get_map_idx(idx, 1)], new_v);
+                            atomicAdd(&newmap[get_map_idx(idx, 2)], 1.0);
+                        }
+                        // visibility cleanup
+                    }
+            }
             """
         ).substitute(
             mahalanobis_thresh=mahalanobis_thresh,
@@ -331,10 +369,57 @@ def add_points_kernel(
             cleanup_cos_thresh=cleanup_cos_thresh,
             enable_edge_shaped=int(enable_edge_shaped),
             enable_visibility_cleanup=int(enable_visibility_cleanup),
+            enable_overhang_rejection=int(enable_overhang_rejection),
+            overhang_margin=float(overhang_margin),
+            overhang_max_age=float(overhang_max_age),
+            enable_cell_top_filter=int(enable_cell_top_filter),
+            cell_top_margin=float(cell_top_margin),
         ),
         name="add_points_kernel",
     )
     return add_points_kernel
+
+
+def frame_top_kernel(
+    resolution,
+    width,
+    height,
+    sensor_noise_factor,
+    min_valid_distance,
+    max_height_range,
+    ramped_height_range_a,
+    ramped_height_range_b,
+    ramped_height_range_c,
+):
+    """Per-cell maximum height of one frame's valid points, stored negated in frame_top (fill with +inf first)."""
+    return cp.ElementwiseKernel(
+        in_params="raw U p, raw U center_x, raw U center_y, raw U R, raw U t",
+        out_params="raw U frame_top",
+        preamble=map_utils(
+            resolution,
+            width,
+            height,
+            sensor_noise_factor,
+            min_valid_distance,
+            max_height_range,
+            ramped_height_range_a,
+            ramped_height_range_b,
+            ramped_height_range_c,
+        ),
+        operation="""
+            U rx = p[i * 3];
+            U ry = p[i * 3 + 1];
+            U rz = p[i * 3 + 2];
+            U x = transform_p(rx, ry, rz, R[0], R[1], R[2], t[0]);
+            U y = transform_p(rx, ry, rz, R[3], R[4], R[5], t[1]);
+            U z = transform_p(rx, ry, rz, R[6], R[7], R[8], t[2]);
+            if (!is_valid(x, y, z, t[0], t[1], t[2])) {return;}
+            int idx = get_idx(x, y, center_x[0], center_y[0]);
+            if (!is_inside(idx)) {return;}
+            atomic_min_float(&frame_top[idx], -z);
+            """,
+        name="frame_top_kernel",
+    )
 
 
 def finalize_map_kernel(width, height, max_variance, initial_variance, outlier_variance):

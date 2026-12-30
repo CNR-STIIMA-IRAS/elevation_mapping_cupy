@@ -22,7 +22,7 @@ from rclpy.duration import Duration
 from rclpy.serialization import serialize_message, deserialize_message
 from grid_map_msgs.msg import GridMap
 from grid_map_msgs.srv import SetGridMap, ProcessFile
-from geometry_msgs.msg import Vector3, Quaternion
+from geometry_msgs.msg import PoseArray, Vector3, Quaternion
 from std_msgs.msg import Float32MultiArray
 from std_msgs.msg import MultiArrayLayout as MAL
 from std_msgs.msg import MultiArrayDimension as MAD
@@ -285,6 +285,37 @@ class ElevationMappingNode(Node):
         self.param.enable_visibility_cleanup = self.get_parameter(
             'enable_visibility_cleanup'
         ).get_parameter_value().bool_value
+        # Optional (absent from older configs): overhang rejection and the cell-top filter, off by default.
+        for name, default in (
+            ('enable_overhang_rejection', False),
+            ('overhang_margin', 0.05),
+            ('overhang_max_age', 1.0),
+            ('enable_cell_top_filter', False),
+            ('cell_top_margin', 0.05),
+            ('enable_foot_anchor', False),
+            ('foot_anchor_topic', '/state_estimator_controller/stance_contact_points'),
+            ('foot_anchor_gain', 0.2),
+            ('foot_anchor_max_step', 0.005),
+            ('foot_anchor_max_residual', 0.10),
+            ('foot_anchor_min_points', 2),
+            ('foot_anchor_max_local_range', 0.0),
+            ('foot_anchor_local_radius', 0.06),
+        ):
+            if not self.has_parameter(name):
+                self.declare_parameter(name, default)
+        self.param.enable_overhang_rejection = bool(self.get_parameter('enable_overhang_rejection').value)
+        self.param.overhang_margin = float(self.get_parameter('overhang_margin').value)
+        self.param.overhang_max_age = float(self.get_parameter('overhang_max_age').value)
+        self.param.enable_cell_top_filter = bool(self.get_parameter('enable_cell_top_filter').value)
+        self.param.cell_top_margin = float(self.get_parameter('cell_top_margin').value)
+        self.enable_foot_anchor = bool(self.get_parameter('enable_foot_anchor').value)
+        self.foot_anchor_topic = str(self.get_parameter('foot_anchor_topic').value)
+        self.foot_anchor_gain = float(self.get_parameter('foot_anchor_gain').value)
+        self.foot_anchor_max_step = float(self.get_parameter('foot_anchor_max_step').value)
+        self.foot_anchor_max_residual = float(self.get_parameter('foot_anchor_max_residual').value)
+        self.foot_anchor_min_points = int(self.get_parameter('foot_anchor_min_points').value)
+        self.foot_anchor_max_local_range = float(self.get_parameter('foot_anchor_max_local_range').value)
+        self.foot_anchor_local_radius = float(self.get_parameter('foot_anchor_local_radius').value)
         self.param.enable_drift_compensation = self.get_parameter(
             'enable_drift_compensation'
         ).get_parameter_value().bool_value
@@ -315,6 +346,15 @@ class ElevationMappingNode(Node):
         self.service_namespace = self._normalize_namespace(service_ns_param)
 
     def register_subscribers(self) -> None:
+        self._foot_anchor_sub = None
+        self._foot_anchor_total = 0.0
+        self._foot_anchor_updates = 0
+        if self.enable_foot_anchor:
+            self._foot_anchor_sub = self.create_subscription(
+                PoseArray, self.foot_anchor_topic, self.foot_anchor_callback, 10)
+            self.get_logger().info(
+                f"Foot anchor on {self.foot_anchor_topic}: gain {self.foot_anchor_gain}, max step "
+                f"{self.foot_anchor_max_step} m, max residual {self.foot_anchor_max_residual} m")
         self._pointcloud_subs = {}
         self._image_syncs = {}
         self._image_filter_subs = {}
@@ -429,6 +469,13 @@ class ElevationMappingNode(Node):
             self.time_interval,
             self.update_time
         )
+        # The initializer needs the map centred on the robot (first pose update) and the initializer frames in
+        # TF (published by the state estimator only once it is active), so it retries until both are there.
+        self.timer_initialize = None
+        # After clear_map, initializer frames stamped before this ROS time are stale (e.g. a respawned robot).
+        self._initialize_not_before = None
+        if self.use_initializer_at_start and len(self.initialize_frame_id) > 0:
+            self.timer_initialize = self.create_timer(0.5, self.initialize_map_from_tf)
         self.timer_cupy_memory_pool = None
         if self.cupy_memory_pool_trim_interval_s > 0.0:
             self.timer_cupy_memory_pool = self.create_timer(
@@ -618,6 +665,7 @@ class ElevationMappingNode(Node):
         try:
             self._map.clear()
             self._last_t = self.get_clock().now().to_msg()
+            self._rearm_initializer()
             self._republish_all_once()
             response.success = True
             response.message = "Elevation map cleared."
@@ -627,6 +675,16 @@ class ElevationMappingNode(Node):
             response.message = str(exc)
             self.get_logger().error(f"clear_map failed: {exc}")
         return response
+
+    def _rearm_initializer(self) -> None:
+        """Run the start-up initializer again after clear_map, from initializer frames newer than now."""
+        if not self.use_initializer_at_start or len(self.initialize_frame_id) == 0:
+            return
+        self._initialize_not_before = self.get_clock().now()
+        if self.timer_initialize is None:
+            self.timer_initialize = self.create_timer(0.5, self.initialize_map_from_tf)
+        else:
+            self.timer_initialize.reset()
 
     def _grid_map_to_numpy(self, grid_map_msg: GridMap):
         if len(grid_map_msg.layers) != len(grid_map_msg.data):
@@ -1016,6 +1074,71 @@ class ElevationMappingNode(Node):
         self._map.move_to(trans, rot)
         self._map_t = t
         self._map_q = q
+
+    def foot_anchor_callback(self, msg: PoseArray) -> None:
+        """Shift the map toward the robot's stance soles (enable_foot_anchor), see ElevationMap.anchor_to_points."""
+        if self._map_t is None or not msg.poses:
+            return
+        points = np.array([[p.position.x, p.position.y, p.position.z] for p in msg.poses], dtype=np.float64)
+        frame = msg.header.frame_id.lstrip('/')
+        if frame and frame != self.map_frame.lstrip('/'):
+            transform = self.safe_lookup_transform(self.map_frame, frame, rclpy.time.Time())
+            if transform is None:
+                return
+            t = transform.transform.translation
+            q = transform.transform.rotation
+            R = quaternion_matrix([q.x, q.y, q.z, q.w])[:3, :3]
+            points = points @ R.T + np.array([t.x, t.y, t.z])
+        delta, median, used = self._map.anchor_to_points(
+            points, self.foot_anchor_gain, self.foot_anchor_max_step, self.foot_anchor_max_residual,
+            self.foot_anchor_min_points, self.foot_anchor_max_local_range, self.foot_anchor_local_radius)
+        if delta != 0.0:
+            self._foot_anchor_total += delta
+            self._foot_anchor_updates += 1
+        self.get_logger().info(
+            f"Foot anchor: last median residual {median:+.4f} m over {used} points, total shift "
+            f"{self._foot_anchor_total:+.3f} m in {self._foot_anchor_updates} updates",
+            throttle_duration_sec=10.0)
+
+    def initialize_map_from_tf(self) -> None:
+        """One-shot map initializer (use_initializer_at_start), as in the ROS 1 node.
+
+        One or two initializer frames: a flat square of side initialize_tf_grid_size around each frame, at the
+        frame's height plus its initialize_tf_offset. Three or more: the surface interpolated between the frames.
+        The cells under a standing robot are otherwise never observed (sensors look ahead, the body occludes them),
+        so the planners would see unknown terrain under the stance feet until the robot walks off its spawn point.
+        Clears what the map held before. Retries every 0.5 s until the map has a pose and every frame is in TF.
+        clear_map runs it again, from frames published after the clear.
+        """
+        if self._map_t is None:
+            return
+        positions = []
+        for frame in self.initialize_frame_id:
+            if not self._tf_buffer.can_transform(self.map_frame, frame, rclpy.time.Time()):
+                return
+            transform = self.safe_lookup_transform(self.map_frame, frame, rclpy.time.Time())
+            if transform is None:
+                return
+            if (self._initialize_not_before is not None
+                    and rclpy.time.Time.from_msg(transform.header.stamp) < self._initialize_not_before):
+                return
+            positions.append(transform.transform.translation)
+        offsets = list(self.initialize_tf_offset)
+        points = []
+        for i, t in enumerate(positions):
+            z = t.z + (offsets[i] if i < len(offsets) else 0.0)
+            if len(positions) >= 3:
+                points.append([t.x, t.y, z])
+            else:
+                h = 0.5 * self.initialize_tf_grid_size
+                points.extend([[t.x + dx, t.y + dy, z] for dx in (-h, h) for dy in (-h, h)])
+        self._map.initialize_map(np.array(points, dtype=np.float32), self.initialize_method)
+        self.timer_initialize.cancel()
+        self.get_logger().info(
+            f"Map initialized ({self.initialize_method}) from {list(self.initialize_frame_id)} with "
+            f"{len(points)} points, grid size {self.initialize_tf_grid_size} m, "
+            f"z = {[round(p[2], 3) for p in points[::max(1, len(points) // len(positions))]]}"
+        )
 
     def update_variance(self) -> None:
         self._map.update_variance()

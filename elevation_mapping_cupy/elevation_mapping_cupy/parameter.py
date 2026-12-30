@@ -96,6 +96,18 @@ class Parameter(Serializable):
                                    (Default: ``True``)
         enable_visibility_cleanup: Enable visibility cleanup.  
                                    (Default: ``True``)
+        enable_overhang_rejection: Drop points whose ray passes more than ``overhang_margin`` below a valid cell
+                                   fused within ``overhang_max_age`` [s] (points under an overhang).  
+                                   (Default: ``False``)
+        overhang_margin: Height [m] the ray must pass below such a cell for the point to be dropped.  
+                         (Default: ``0.05``)
+        overhang_max_age: Time [s] since the overhang cell was last fused; older cells are cleaned up as before.  
+                          (Default: ``1.0``)
+        enable_cell_top_filter: Drop points more than ``cell_top_margin`` below the highest point of their own cell
+                                in the same frame (riser points in a step-edge cell).  
+                                (Default: ``False``)
+        cell_top_margin: Height [m] below the cell's frame maximum beyond which a point is dropped.  
+                         (Default: ``0.05``)
         enable_overlap_clearance: Enable overlap clearance.  
                                   (Default: ``True``)
         use_only_above_for_upper_bound: Use only above for upper bound.  
@@ -197,6 +209,11 @@ class Parameter(Serializable):
     enable_edge_sharpen: bool = True  # enable edge sharpening
     enable_drift_compensation: bool = True  # enable drift compensation
     enable_visibility_cleanup: bool = True  # enable visibility cleanup
+    enable_overhang_rejection: bool = False  # drop points seen under a recently observed overhang
+    overhang_margin: float = 0.05  # [m] ray must pass this far below the overhang cell
+    overhang_max_age: float = 1.0  # [s] overhang cell must have been fused within this time
+    enable_cell_top_filter: bool = False  # keep only each cell's top surface within one frame
+    cell_top_margin: float = 0.05  # [m] points this far below the cell's frame maximum are dropped
     enable_overlap_clearance: bool = True  # enable overlap clearance
     use_only_above_for_upper_bound: bool = True  # use only above for upper bound
     use_chainer: bool = True  # use chainer as a backend of traversability filter or pytorch. If false, it uses pytorch. pytorch requires ~2GB more GPU memory compared to chainer but runs faster.

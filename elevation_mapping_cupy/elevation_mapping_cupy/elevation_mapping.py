@@ -19,6 +19,7 @@ from elevation_mapping_cupy.parameter import Parameter
 
 from elevation_mapping_cupy.kernels import (
     add_points_kernel,
+    frame_top_kernel,
 )
 
 from elevation_mapping_cupy.kernels import sum_kernel
@@ -316,6 +317,25 @@ class ElevationMap:
             self.param.ramped_height_range_c,
             self.param.enable_edge_sharpen,
             self.param.enable_visibility_cleanup,
+            self.param.enable_overhang_rejection,
+            self.param.overhang_margin,
+            self.param.overhang_max_age,
+            self.param.enable_cell_top_filter,
+            self.param.cell_top_margin,
+        )
+        # Negated per-cell maximum height of the current frame, read by overhang rejection and the cell-top filter
+        # (+inf = no point).
+        self.frame_top = cp.full((self.cell_n, self.cell_n), cp.inf, dtype=self.data_type)
+        self.frame_top_kernel = frame_top_kernel(
+            self.resolution,
+            self.cell_n,
+            self.cell_n,
+            self.param.sensor_noise_factor,
+            self.param.min_valid_distance,
+            self.param.max_height_range,
+            self.param.ramped_height_range_a,
+            self.param.ramped_height_range_b,
+            self.param.ramped_height_range_c,
         )
         self.error_counting_kernel = error_counting_kernel(
             self.resolution,
@@ -404,6 +424,17 @@ class ElevationMap:
                 if np.abs(self.mean_error) < self.param.max_drift:
                     correction = self.mean_error * self.param.drift_compensation_alpha
                     self.map_snapshot[0] += correction
+            if self.param.enable_overhang_rejection or self.param.enable_cell_top_filter:
+                self.frame_top.fill(cp.inf)
+                self.frame_top_kernel(
+                    points,
+                    self.center[:1],
+                    self.center[1:2],
+                    R,
+                    t,
+                    self.frame_top,
+                    size=(points.shape[0]),
+                )
             self.add_points_kernel(
                 self.center[:1],
                 self.center[1:2],
@@ -411,6 +442,7 @@ class ElevationMap:
                 t,
                 self.map_snapshot,
                 self.normal_map,
+                self.frame_top,
                 points,
                 self.new_map,
                 self.visibility_map,
@@ -476,6 +508,64 @@ class ElevationMap:
 
         """
         return self.additive_mean_error
+
+    def anchor_to_points(self, points, gain, max_step, max_residual, min_points, max_local_range=0.0,
+                         local_radius=0.0):
+        """Shift the map vertically toward contact points known to lie on the terrain (e.g. the robot's stance soles).
+
+        The map is built in the odometry frame from a drifting state estimate, so cells observed earlier carry the
+        offset the estimate had then. Feet planned on such cells touch down early or late. This moves the whole map by
+        a fraction of the median (point z - cell elevation) over the points that fall on valid cells, so the terrain
+        under the feet agrees with the estimate the controllers use.
+
+        Args:
+            points (numpy.ndarray): (N, 3) contact points in the map frame.
+            gain (float): fraction of the median residual applied per call.
+            max_step (float): bound on the shift applied per call [m].
+            max_residual (float): points whose |residual| exceeds this are ignored (foot off its cell, map spike) [m].
+            min_points (int): minimum number of usable points.
+            max_local_range (float): when > 0, a point is used only if every cell within local_radius of it is valid
+                and their elevations span at most this [m]. A sole at a step edge otherwise reads the cell of the
+                other step: its residual (a riser height) is rejected by max_residual only until the map has shifted
+                by the riser minus max_residual, after which it counts and pushes the map further (go2 stairs: the
+                map rose 0.2-1.0 m while the estimate drifted 5 cm). 0 disables the check.
+            local_radius (float): half-size [m] of the square window checked by max_local_range.
+
+        Returns:
+            tuple: (applied shift [m], median residual [m] or nan, number of usable points).
+        """
+        if points is None or len(points) == 0:
+            return 0.0, float("nan"), 0
+        res = self.resolution
+        n = self.cell_n
+        center = cp.asnumpy(self.center)
+        cols = np.floor((points[:, 0] - center[0]) / res + 0.5 * (n - 1) + 0.5).astype(np.int64)
+        rows = np.floor((points[:, 1] - center[1]) / res + 0.5 * (n - 1) + 0.5).astype(np.int64)
+        inside = (cols >= 1) & (cols < n - 1) & (rows >= 1) & (rows < n - 1)
+        if not inside.any():
+            return 0.0, float("nan"), 0
+        rows, cols, z = rows[inside], cols[inside], points[inside, 2]
+        k = int(np.ceil(local_radius / res)) if max_local_range > 0.0 else 0
+        flat = np.ones(rows.shape, dtype=bool)
+        with self.map_lock:
+            h = cp.asnumpy(self.elevation_map[0, rows, cols]) + float(center[2])
+            valid = cp.asnumpy(self.elevation_map[2, rows, cols]) > 0.5
+            if max_local_range > 0.0:
+                for i, (r, c) in enumerate(zip(rows, cols)):
+                    r0, r1, c0, c1 = max(r - k, 0), min(r + k + 1, n), max(c - k, 0), min(c + k + 1, n)
+                    window = cp.asnumpy(self.elevation_map[0, r0:r1, c0:c1])
+                    window_valid = cp.asnumpy(self.elevation_map[2, r0:r1, c0:c1]) > 0.5
+                    flat[i] = window_valid.all() and float(window.max() - window.min()) <= max_local_range
+        residual = (z - h)[valid & flat]
+        residual = residual[np.abs(residual) <= max_residual]
+        if residual.size < max(1, int(min_points)):
+            return 0.0, float("nan"), int(residual.size)
+        median = float(np.median(residual))
+        delta = float(np.clip(gain * median, -max_step, max_step))
+        if delta != 0.0:
+            self.shift_map_z(delta)
+            self.plugin_manager.reset_layers()
+        return delta, median, int(residual.size)
 
     def update_variance(self):
         """Adds the time variacne to the valid cells."""
@@ -1042,7 +1132,9 @@ class ElevationMap:
         with self.map_lock:
             points = cp.asarray(points, dtype=self.data_type)
             indices = transform_to_map_index(points[:, :2], self.center[:2], self.cell_n, self.resolution)
-            points[:, :2] = indices.astype(points.dtype)
+            # The layers are indexed [row = y, col = x] (as the point-cloud kernels write them), while
+            # transform_to_map_index returns (x, y): swap so the initialized patch is not transposed.
+            points[:, :2] = indices[:, ::-1].astype(points.dtype)
             points[:, 2] -= self.center[2]
             self.map_initializer(self.elevation_map, points, method)
             if self.param.dilation_size_initialize > 0:

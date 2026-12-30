@@ -63,6 +63,13 @@ install(
     include/convex_plane_decomposition_ros/RosVisualizations.h
   DESTINATION include/${PROJECT_NAME}/convex_plane_decomposition_ros
 )
+# ROS 2 node (ported from the ROS 1 ConvexPlaneDecompositionRos/Node sources, which are not built).
+add_executable(convex_plane_decomposition_node src/ConvexPlaneDecompositionRos2Node.cpp)
+target_compile_features(convex_plane_decomposition_node PUBLIC cxx_std_17)
+target_link_libraries(convex_plane_decomposition_node ${PROJECT_NAME} Eigen3::Eigen)
+ament_target_dependencies(convex_plane_decomposition_node ${dependencies})
+install(TARGETS convex_plane_decomposition_node DESTINATION lib/${PROJECT_NAME})
+
 install(DIRECTORY config data DESTINATION share/${PROJECT_NAME})
 
 ament_export_dependencies(${dependencies})

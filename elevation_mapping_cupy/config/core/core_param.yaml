@@ -59,6 +59,11 @@
     #### Feature toggles ########
     enable_edge_sharpen: true
     enable_visibility_cleanup: true
+    enable_overhang_rejection: false            # drop points whose ray passes under a still-observed surface
+    overhang_margin: 0.05                       # [m]
+    overhang_max_age: 1.0                       # [s] since the overhang cell was last fused
+    enable_cell_top_filter: false               # drop points below their cell's top within one frame
+    cell_top_margin: 0.05                       # [m]
     enable_drift_compensation: true
     enable_overlap_clearance: true
     enable_pointcloud_publishing: false
@@ -75,7 +80,7 @@
     initialize_tf_offset: [0.0]                                         # Optional z-offset(s) for initializer (same length as initialize_frame_id).
     dilation_size_initialize: 2                                         # dilation size after the init.
     initialize_tf_grid_size: 1.0                                        # This is not used if number of tf is more than 3.
-    use_initializer_at_start: true                                      # Use initializer when the node starts.
+    use_initializer_at_start: false                                     # Use initializer when the node starts (needs initialize_frame_id in TF; retried until it is).
 
     #### Default Plugins ########
     # plugin_config_file is resolved internally (package share) by the node.
